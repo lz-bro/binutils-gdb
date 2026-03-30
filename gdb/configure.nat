@@ -325,7 +325,8 @@ case ${gdb_host} in
 	    riscv*)
 		# Host: RISC-V, running Linux
 		NATDEPFILES="${NATDEPFILES} riscv-linux-nat.o \
-		nat/riscv-linux-tdesc.o"
+		nat/riscv-linux-tdesc.o nat/riscv-hw-point.o \
+		nat/riscv-linux.o nat/riscv-linux-hw-point.o"
 		;;
 	    s390)
 		# Host: S390, running Linux
