@@ -1571,6 +1571,9 @@ HFILES_NO_SRCDIR = \
 	nat/linux-procfs.h \
 	nat/linux-ptrace.h \
 	nat/linux-waitpid.h \
+	nat/riscv-hw-point.h \
+	nat/riscv-linux.h \
+	nat/riscv-linux-hw-point.h \
 	nat/loongarch-hw-point.h \
 	nat/loongarch-linux.h \
 	nat/loongarch-linux-hw-point.h \

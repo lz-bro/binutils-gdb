@@ -22,9 +22,13 @@
 #include "riscv-tdep.h"
 #include "inferior.h"
 
+#include "cli/cli-cmds.h"
 #include "elf/common.h"
 
 #include "nat/riscv-linux-tdesc.h"
+#include "nat/riscv-hw-point.h"
+#include "nat/riscv-linux.h"
+#include "nat/riscv-linux-hw-point.h"
 
 #include <sys/ptrace.h>
 
@@ -41,6 +45,37 @@ public:
   /* Add our register access methods.  */
   void fetch_registers (struct regcache *regcache, int regnum) override;
   void store_registers (struct regcache *regcache, int regnum) override;
+
+  /* Add our hardware breakpoint and watchpoint implementation.  */
+  int can_use_hw_breakpoint (enum bptype type, int cnt, int othertype) override;
+  int region_ok_for_hw_watchpoint (CORE_ADDR addr, int len) override;
+  int insert_hw_breakpoint (struct gdbarch *gdbarch,
+			    struct bp_target_info *bp_tgt) override;
+  int remove_hw_breakpoint (struct gdbarch *gdbarch,
+			    struct bp_target_info *bp_tgt) override;
+  int insert_watchpoint (CORE_ADDR addr, int len, enum target_hw_bp_type type,
+			 struct expression *cond) override;
+  int remove_watchpoint (CORE_ADDR addr, int len, enum target_hw_bp_type type,
+			 struct expression *cond) override;
+  bool stopped_by_watchpoint () override;
+  std::vector<CORE_ADDR> stopped_data_addresses () override;
+
+  /* Override the GNU/Linux inferior startup hook. */
+  void post_startup_inferior (ptid_t ptid) override;
+
+  /* Override the GNU/Linux post attach hook. */
+  void post_attach (int pid) override;
+
+  /* These three defer to common nat/ code. */
+  void low_new_thread (struct lwp_info *lp) override
+  { riscv_linux_new_thread (lp); }
+  void low_delete_thread (struct arch_lwp_info *lp) override
+  { riscv_linux_delete_thread (lp); }
+  void low_prepare_to_resume (struct lwp_info *lp) override
+  { riscv_linux_prepare_to_resume (lp); }
+
+  void low_new_fork (struct lwp_info *parent, pid_t child_pid) override;
+  void low_forget_process (pid_t pid) override;
 
   /* Read suitable target description.  */
   const struct target_desc *read_description () override;
@@ -327,6 +362,261 @@ riscv_linux_nat_target::store_registers (struct regcache *regcache, int regnum)
      now.  */
 }
 
+/* Check if nat target can use hardware breakpoints/watchpoints. */
+
+int
+riscv_linux_nat_target::can_use_hw_breakpoint (enum bptype type, int cnt,
+					       int othertype)
+{
+  switch (type)
+    {
+    case bp_hardware_breakpoint:
+    case bp_hardware_watchpoint:
+    case bp_read_watchpoint:
+    case bp_access_watchpoint:
+    case bp_watchpoint:
+      if (riscv_num_hwbp_regs == 0)
+	return 0;
+      break;
+    default:
+      gdb_assert_not_reached ("unexpected breakpoint type");
+    }
+  return 1;
+}
+
+int
+riscv_linux_nat_target::region_ok_for_hw_watchpoint (CORE_ADDR addr,
+						     int len)
+{
+  return riscv_region_ok_for_watchpoint (addr, len);
+}
+
+/* Insert a hardware breakpoint at BP_TGT->placed_address.
+   Return 0 if point is inserted, -1 if not. */
+
+int
+riscv_linux_nat_target::insert_hw_breakpoint (struct gdbarch *gdbarch,
+					      struct bp_target_info *bp_tgt)
+{
+  int ret;
+  CORE_ADDR addr = bp_tgt->placed_address = bp_tgt->reqstd_address;
+  int len;
+  const enum target_hw_bp_type type = hw_execute;
+  struct riscv_debug_reg_state *state
+	= riscv_get_debug_reg_state (inferior_ptid.pid ());
+
+  gdbarch_breakpoint_from_pc (gdbarch, &addr, &len);
+
+  if (show_debug_regs)
+    gdb_printf (gdb_stdlog,
+		"insert_hw_breakpoint on entry (addr=0x%08lx, len=%d))\n",
+		(unsigned long) addr, len);
+
+  ret = riscv_handle_point (type, addr, len, 1 /* is_insert */,
+			    inferior_ptid, state);
+
+  if (show_debug_regs)
+    {
+      riscv_show_debug_reg_state (state,
+				  "insert_hw_breakpoint", addr, len, type);
+    }
+
+  return ret;
+}
+
+/* Remove a hardware breakpoint at BP_TGT->placed_address.
+   Return 0 if point is inserted, -1 if not. */
+
+int
+riscv_linux_nat_target::remove_hw_breakpoint (struct gdbarch *gdbarch,
+					      struct bp_target_info *bp_tgt)
+{
+  int ret, len;
+  CORE_ADDR addr = bp_tgt->placed_address;
+  const enum target_hw_bp_type type = hw_execute;
+  struct riscv_debug_reg_state *state
+    = riscv_get_debug_reg_state (inferior_ptid.pid ());
+
+  gdbarch_breakpoint_from_pc (gdbarch, &addr, &len);
+
+  if (show_debug_regs)
+    gdb_printf (gdb_stdlog,
+		"remove_hw_breakpoint on entry (addr=0x%08lx, len=%d))\n",
+		(unsigned long) addr, len);
+
+  ret = riscv_handle_point (type, addr, len, 0 /* is_insert */,
+			    inferior_ptid, state);
+
+  if (show_debug_regs)
+    {
+      riscv_show_debug_reg_state (state,
+				  "remove_hw_watchpoint", addr, len, type);
+    }
+
+  return ret;
+}
+
+/* Insert a hardware watchpoint of type TYPE on region starting at address ADDR
+   with LEN legth. Return 0 if point is inserted, -1 if not. */
+
+int
+riscv_linux_nat_target::insert_watchpoint (CORE_ADDR addr, int len,
+					   enum target_hw_bp_type type,
+					   struct expression *cond)
+{
+  int ret;
+  struct riscv_debug_reg_state *state
+	= riscv_get_debug_reg_state (inferior_ptid.pid ());
+
+  if (show_debug_regs)
+    gdb_printf (gdb_stdlog,
+		"insert_watchpoint on entry (addr=0x%08lx, len=%d)\n",
+		(unsigned long) addr, len);
+
+  gdb_assert (type != hw_execute);
+
+  ret = riscv_handle_point (type, addr, len, 1 /* is_insert */,
+			    inferior_ptid, state);
+
+  if (show_debug_regs)
+    {
+      riscv_show_debug_reg_state (state,
+				  "insert_watchpoint", addr, len, type);
+    }
+
+  return ret;
+}
+
+/* Remove a hardware watchpoint of type TYPE on region starting at address ADDR
+   with LEN legth. Return 0 if point is inserted, -1 if not. */
+
+int
+riscv_linux_nat_target::remove_watchpoint (CORE_ADDR addr, int len,
+					   enum target_hw_bp_type type,
+					   struct expression *cond)
+{
+  int ret;
+  struct riscv_debug_reg_state *state
+	= riscv_get_debug_reg_state (inferior_ptid.pid ());
+
+  if (show_debug_regs)
+    gdb_printf (gdb_stdlog,
+		"remove_watchpoint on entry (addr=0x%08lx, len=%d)\n",
+		(unsigned long) addr, len);
+
+  gdb_assert (type != hw_execute);
+
+  ret = riscv_handle_point (type, addr, len, 0 /* is_insert */,
+			    inferior_ptid, state);
+
+  if (show_debug_regs)
+    {
+      riscv_show_debug_reg_state (state,
+				  "remove_watchpoint", addr, len, type);
+    }
+
+  return ret;
+}
+
+/* Implement the "stopped_data_addresses" target_ops method. */
+
+std::vector<CORE_ADDR>
+riscv_linux_nat_target::stopped_data_addresses ()
+{
+  int i;
+  siginfo_t siginfo;
+  CORE_ADDR addr_trap;
+  struct riscv_debug_reg_state *state;
+  std::vector<CORE_ADDR> matching_addresses;
+
+  if (!linux_nat_get_siginfo (inferior_ptid, &siginfo))
+    return {};
+
+  /* This must be a hardware breakpoint.  */
+  if (siginfo.si_signo != SIGTRAP || (siginfo.si_code & 0xffff) != TRAP_HWBKPT)
+    return {};
+
+  addr_trap = (CORE_ADDR) siginfo.si_addr;
+  state = riscv_get_debug_reg_state (inferior_ptid.pid ());
+
+  /* Check if the address matches any watched address.  */
+  for (i = 0; i < riscv_num_hwbp_regs; i++)
+    {
+      CORE_ADDR addr = state->dr_addr_hwbp[i];
+      if (state->dr_ref_count_hwbp[i]
+	  && addr_trap == addr
+	  && state->dr_type_hwbp[i] != hw_execute)
+	{
+	  matching_addresses.push_back (addr);
+	}
+    }
+  return matching_addresses;
+}
+
+/* Implement the "stopped_by_watchpoint" target_ops method.  */
+
+bool
+riscv_linux_nat_target::stopped_by_watchpoint ()
+{
+  return !stopped_data_addresses ().empty ();
+}
+
+/* Implement the virtual inf_ptrace_target::post_startup_inferior method. */
+
+void
+riscv_linux_nat_target::post_startup_inferior (ptid_t ptid)
+{
+  low_forget_process (ptid.pid ());
+  riscv_linux_get_debug_reg_capacity (ptid.pid ());
+  linux_nat_target::post_startup_inferior (ptid);
+}
+
+/* Implement the "post_attach" target_ops method.  */
+
+void
+riscv_linux_nat_target::post_attach (int pid)
+{
+  low_forget_process (pid);
+  riscv_linux_get_debug_reg_capacity (pid);
+  linux_nat_target::post_attach (pid);
+}
+
+/* linux_nat_new_fork hook.   */
+
+void
+riscv_linux_nat_target::low_new_fork (struct lwp_info *parent,
+				      pid_t child_pid)
+{
+  pid_t parent_pid;
+  struct riscv_debug_reg_state *parent_state;
+  struct riscv_debug_reg_state *child_state;
+
+  /* NULL means no watchpoint has ever been set in the parent.  In
+     that case, there's nothing to do.  */
+  if (parent->arch_private == NULL)
+    return;
+
+  /* GDB core assumes the child inherits the watchpoints/hw
+     breakpoints of the parent, and will remove them all from the
+     forked off process.  Copy the debug registers mirrors into the
+     new process so that all breakpoints and watchpoints can be
+     removed together.  */
+
+  parent_pid = parent->ptid.pid ();
+  parent_state = riscv_get_debug_reg_state (parent_pid);
+  child_state = riscv_get_debug_reg_state (child_pid);
+  *child_state = *parent_state;
+}
+
+/* Called whenever GDB is no longer debugging process PID.  It deletes
+   data structures that keep track of debug register state.  */
+
+void
+riscv_linux_nat_target::low_forget_process (pid_t pid)
+{
+  riscv_remove_debug_reg_state (pid);
+}
+
 /* Initialize RISC-V Linux native support.  */
 
 INIT_GDB_FILE (riscv_linux_nat)
@@ -334,4 +624,19 @@ INIT_GDB_FILE (riscv_linux_nat)
   /* Register the target.  */
   linux_target = &the_riscv_linux_nat_target;
   add_inf_child_target (&the_riscv_linux_nat_target);
+
+  /* Add a maintenance command to enable printing the RISC-V internal
+     debug registers mirror variables. */
+  add_setshow_boolean_cmd ("show-debug-regs", class_maintenance,
+			   &show_debug_regs, _("\
+Set whether to show the RISC-V debug registers state."), _("\
+Show whether to show the RISC-V debug registers state."), _("\
+Use \"on\" to enable, \"off\" to disable.\n\
+If enabled, the debug registers values are shown when GDB inserts\n\
+or removes a hardware breakpoint or watchpoint, and when the inferior\n\
+triggers a breakpoint or watchpoint."),
+			   NULL,
+			   NULL,
+			   &maintenance_set_cmdlist,
+			   &maintenance_show_cmdlist);
 }
