@@ -284,6 +284,9 @@ case "${gdbserver_host}" in
   riscv*-*-linux*)	srv_tgtobj="arch/riscv.o nat/riscv-linux-tdesc.o"
 			srv_tgtobj="${srv_tgtobj} linux-riscv-low.o"
 			srv_tgtobj="${srv_tgtobj} ${srv_linux_obj}"
+			srv_tgtobj="${srv_tgtobj} nat/riscv-hw-point.o"
+			srv_tgtobj="${srv_tgtobj} nat/riscv-linux.o"
+			srv_tgtobj="${srv_tgtobj} nat/riscv-linux-hw-point.o"
 			srv_linux_regsets=yes
 			srv_linux_usrregs=yes
 			srv_linux_thread_db=yes
